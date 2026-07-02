@@ -1,0 +1,983 @@
+---
+title: "Modelado y simulacion del Clausura 2025"
+jupyter: python3
+format:
+  ipynb: default
+---
+
+# 1. Imports
+
+```{python}
+from __future__ import annotations
+
+from collections import defaultdict, namedtuple
+from math import exp, factorial
+from pathlib import Path
+import math
+import random
+import warnings
+
+import numpy as np
+import pandas as pd
+import pyprojroot
+import statsmodels.api as sm
+import statsmodels.formula.api as smf
+from pandas.api.types import CategoricalDtype
+from scipy.special import gammaln
+from scipy.stats import chi2
+from scipy.stats import nbinom as scipy_nbinom
+
+warnings.filterwarnings("ignore")
+pd.set_option("display.max_rows", 70)
+```
+
+```{python}
+SEED = 42
+random.seed(SEED)
+np.random.seed(SEED)
+
+ROOT = pyprojroot.here()
+DATA_DIR = ROOT / "datos"
+BASE_PRE_CLAUSURA = DATA_DIR / "basetotal_casi.xlsx"
+BASE_COMPLETA = DATA_DIR / "basetotal.xlsx"
+
+APERTURA_ROUND = "Torneo Apertura — Regular season"
+CLAUSURA_ROUND = "Torneo Clausura — Regular season"
+
+T_EST = pd.Timestamp("2025-06-01")
+VAL_START = pd.Timestamp("2025-01-23")
+XI_GRID = [0.00, 0.25, 0.50, 0.75, 1.00, 1.50, 2.00, 3.00]
+N_SIMULACIONES = 5_000
+
+FORMULA = (
+    "goals ~ HA_base + HA_copa_extra "
+    "+ C(team, Treatment('San Lorenzo')) "
+    "+ C(opponent, Treatment('San Lorenzo'))"
+)
+FORMULA
+```
+
+```{python}
+TEAM_NAME_MAP = {
+    "Arg Juniors": "Argentinos Juniors",
+    "Cen. Córdoba–SdE": "Central Córdoba (SdE)",
+    "Estudiantes–LP": "Estudiantes (LP)",
+    "Gimnasia–LP": "Gimnasia y Esgrima La Plata",
+    "Ind. Rivadavia": "Independiente Rivadavia",
+    "Newell's OB": "Newell's Old Boys",
+    "Unión": "Unión de Santa Fe",
+    "Atlé Tucumán": "Atlético Tucumán",
+    "Defensa y Just": "Defensa y Justicia",
+    "San Martín de San Juan": "San Martín (SJ)",
+    "Talleres": "Talleres (Córdoba)",
+}
+
+ZONA_A_TEAMS = [
+    "Aldosivi", "Argentinos Juniors", "Banfield", "Barracas Central",
+    "Belgrano", "Boca Juniors", "Central Córdoba (SdE)", "Defensa y Justicia",
+    "Estudiantes (LP)", "Huracán", "Independiente Rivadavia",
+    "Newell's Old Boys", "Racing Club", "Tigre", "Unión de Santa Fe",
+]
+ZONA_B_TEAMS = [
+    "Atlético Tucumán", "Deportivo Riestra", "Gimnasia y Esgrima La Plata",
+    "Godoy Cruz", "Independiente", "Instituto", "Lanús", "Platense",
+    "River Plate", "Rosario Central", "San Lorenzo", "San Martín (SJ)",
+    "Sarmiento", "Talleres (Córdoba)", "Vélez Sarsfield",
+]
+ZONA_A_SET = set(ZONA_A_TEAMS)
+ZONA_B_SET = set(ZONA_B_TEAMS)
+```
+
+# 2. Lectura y descripcion breve de datos
+
+```{python}
+def load_matches(path: Path) -> pd.DataFrame:
+    df = pd.read_excel(path).copy()
+    df["date"] = pd.to_datetime(df["date"])
+    df["round"] = df["round"].astype(str).str.strip()
+    for col in ["home_team", "away_team"]:
+        df[col] = df[col].map(TEAM_NAME_MAP).fillna(df[col])
+    return df
+
+
+df_pre = load_matches(BASE_PRE_CLAUSURA)
+df_full = load_matches(BASE_COMPLETA)
+
+print("Base pre Clausura:", df_pre.shape, df_pre["date"].min().date(), "a", df_pre["date"].max().date())
+print("Base completa:    ", df_full.shape, df_full["date"].min().date(), "a", df_full["date"].max().date())
+display(df_pre.head())
+```
+
+```{python}
+def brief_profile(df: pd.DataFrame, name: str) -> pd.Series:
+    teams = set(df["home_team"]) | set(df["away_team"])
+    return pd.Series(
+        {
+            "archivo": name,
+            "filas": len(df),
+            "fecha_min": df["date"].min().date(),
+            "fecha_max": df["date"].max().date(),
+            "equipos": len(teams),
+            "duplicados_partido": df.duplicated(["date", "home_team", "away_team", "season", "league", "round"]).sum(),
+            "goles_negativos": ((df["home_score"] < 0) | (df["away_score"] < 0)).sum(),
+            "local_igual_visitante": (df["home_team"] == df["away_team"]).sum(),
+        }
+    )
+
+
+profiles = pd.DataFrame(
+    [
+        brief_profile(df_pre, "basetotal_casi.xlsx"),
+        brief_profile(df_full, "basetotal.xlsx"),
+    ]
+)
+display(profiles)
+display(df_full["round"].value_counts().rename("partidos").to_frame())
+```
+
+```{python}
+key_cols = [
+    "date", "home_team", "away_team", "home_score", "away_score",
+    "season", "league", "round", "match_week", "tournament_phase", "match_phase",
+]
+marker = df_pre[key_cols].drop_duplicates().assign(en_pre=True)
+extra_full = df_full.merge(marker, on=key_cols, how="left")
+extra_full = extra_full[extra_full["en_pre"].isna()].drop(columns=["en_pre"])
+
+print(f"Filas que estan en basetotal.xlsx y no en basetotal_casi.xlsx: {len(extra_full)}")
+display(extra_full["round"].value_counts().rename("filas_extra").to_frame())
+display(extra_full[["date", "home_team", "away_team", "home_score", "away_score", "round", "match_week"]].head(10))
+```
+
+Interpretacion de trabajo:
+
+- `basetotal_casi.xlsx` corta el 2025-06-01 y se usa para entrenar.
+- `basetotal.xlsx` agrega los 195 partidos del Clausura 2025 regular y se usa para tomar fixture/localia real.
+- Para una simulacion ex ante del Clausura no se usan los goles del Clausura como entrenamiento.
+
+# 3. Funciones necesarias
+
+## Preparacion de datos
+
+```{python}
+def add_context_columns(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    neutral_rounds = {
+        "Quarter-finals", "Semi-finals", "Final",
+        "Relegation play-off", "Copa Sudamericana qualifying play-off",
+    }
+    out["neutral_ground"] = out["round"].isin(neutral_rounds).astype(int)
+
+    copa_2021_2022_qf = (
+        out["league"].eq("Copa de la Liga")
+        & out["season"].isin([2021, 2022])
+        & out["round"].eq("Quarter-finals")
+    )
+    liga_2025_fixed = (
+        out["league"].eq("Liga Profesional")
+        & out["season"].eq(2025)
+        & out["round"].isin(["Quarter-finals", "Semi-finals"])
+    )
+    out.loc[copa_2021_2022_qf | liga_2025_fixed, "neutral_ground"] = 0
+    out["neutral_ground"] = out["neutral_ground"].astype(int)
+    out["is_copa"] = out["league"].str.contains("Copa", case=False, na=False).astype(int)
+    return out
+
+
+def build_goal_model_data(df_matches: pd.DataFrame) -> pd.DataFrame:
+    home = (
+        df_matches[["home_team", "away_team", "home_score", "neutral_ground", "is_copa", "date"]]
+        .assign(home=1)
+        .rename(columns={"home_team": "team", "away_team": "opponent", "home_score": "goals"})
+    )
+    away = (
+        df_matches[["away_team", "home_team", "away_score", "neutral_ground", "is_copa", "date"]]
+        .assign(home=0)
+        .rename(columns={"away_team": "team", "home_team": "opponent", "away_score": "goals"})
+    )
+    data = pd.concat([home, away], ignore_index=True)
+    data["goals"] = data["goals"].astype(int)
+    data["home"] = data["home"].astype(int)
+    data["non_neutral"] = 1 - data["neutral_ground"].astype(int)
+    data["HA_base"] = (data["home"] * data["non_neutral"]).astype(int)
+    data["HA_copa_extra"] = (data["HA_base"] * data["is_copa"].astype(int)).astype(int)
+    data["date"] = pd.to_datetime(data["date"])
+    data["delta_t"] = (T_EST - data["date"]).dt.days / 365.25
+    return data
+
+
+def set_reference_team(data: pd.DataFrame, reference_team: str = "San Lorenzo"):
+    teams = sorted(set(data["team"]) | set(data["opponent"]))
+    if reference_team not in teams:
+        raise ValueError(f"No aparece el equipo de referencia: {reference_team}")
+    levels = [reference_team] + [team for team in teams if team != reference_team]
+    cat_type = CategoricalDtype(categories=levels, ordered=False)
+    out = data.copy()
+    out["team"] = out["team"].astype(cat_type)
+    out["opponent"] = out["opponent"].astype(cat_type)
+    return out, levels, cat_type
+```
+
+## Ajuste y evaluacion de modelos
+
+```{python}
+def temporal_weights(data: pd.DataFrame, xi: float) -> np.ndarray:
+    return np.exp(-xi * data["delta_t"].to_numpy())
+
+
+def fit_poisson(data: pd.DataFrame, xi: float = 0.0):
+    return smf.glm(
+        FORMULA,
+        data=data,
+        family=sm.families.Poisson(),
+        freq_weights=temporal_weights(data, xi),
+    ).fit(disp=False)
+
+
+def fit_nb_free_alpha(data: pd.DataFrame):
+    try:
+        model = smf.negativebinomial(FORMULA, data=data).fit(
+            disp=False, method="bfgs", maxiter=300
+        )
+        alpha = float(model.params.get("alpha", np.nan))
+        return model, alpha
+    except Exception as exc:
+        print(f"Advertencia: Binomial Negativa libre no convergio ({exc}). Se usa Poisson como fallback.")
+        return fit_poisson(data, xi=0.0), 0.0
+
+
+def fit_nb_weighted(data: pd.DataFrame, xi: float, alpha: float):
+    if not np.isfinite(alpha) or alpha <= 0:
+        return fit_poisson(data, xi=xi)
+    return smf.glm(
+        FORMULA,
+        data=data,
+        family=sm.families.NegativeBinomial(alpha=alpha),
+        freq_weights=temporal_weights(data, xi),
+    ).fit(disp=False)
+
+
+def estimate_nb_alpha(data: pd.DataFrame) -> float:
+    _, alpha = fit_nb_free_alpha(data)
+    if not np.isfinite(alpha):
+        return 0.0
+    return max(float(alpha), 0.0)
+```
+
+```{python}
+def log_score_poisson(model, data_val: pd.DataFrame) -> float:
+    mu = np.asarray(model.predict(data_val), dtype=float)
+    y = data_val["goals"].to_numpy(dtype=float)
+    return float(
+        np.mean(
+            y * np.log(np.maximum(mu, 1e-10))
+            - mu
+            - np.array([math.lgamma(v + 1) for v in y])
+        )
+    )
+
+
+def log_score_nb(model, data_val: pd.DataFrame, alpha: float) -> float:
+    if alpha <= 0:
+        return log_score_poisson(model, data_val)
+    mu = np.asarray(model.predict(data_val), dtype=float)
+    y = data_val["goals"].to_numpy(dtype=float)
+    r = 1.0 / max(alpha, 1e-10)
+    return float(
+        np.mean(
+            gammaln(y + r)
+            - gammaln(r)
+            - gammaln(y + 1)
+            + r * np.log(r / (r + mu))
+            + y * np.log(np.maximum(mu / (r + mu), 1e-10))
+        )
+    )
+
+
+def select_xi(data_train: pd.DataFrame, data_val: pd.DataFrame) -> tuple[float, float, dict, dict]:
+    scores_pois = {}
+    scores_nb = {}
+    alpha_nb = estimate_nb_alpha(data_train)
+    for xi in XI_GRID:
+        m_p = fit_poisson(data_train, xi=xi)
+        scores_pois[xi] = log_score_poisson(m_p, data_val)
+
+        m_nb = fit_nb_weighted(data_train, xi=xi, alpha=alpha_nb)
+        scores_nb[xi] = log_score_nb(m_nb, data_val, alpha_nb)
+
+    return (
+        max(scores_pois, key=scores_pois.get),
+        max(scores_nb, key=scores_nb.get),
+        scores_pois,
+        scores_nb,
+    )
+```
+
+## Prediccion y simulacion
+
+```{python}
+def outcome_probs(lH: float, lA: float, max_goals: int | None = None) -> tuple[float, float, float]:
+    if max_goals is None:
+        max_goals = int(max(10, np.ceil(lH + lA + 6 * np.sqrt(max(lH + lA, 1e-9)))))
+    p_home = p_draw = p_away = 0.0
+    for gh in range(max_goals + 1):
+        pH = exp(-lH) * (lH**gh) / factorial(gh)
+        for ga in range(max_goals + 1):
+            pA = exp(-lA) * (lA**ga) / factorial(ga)
+            p = pH * pA
+            if gh > ga:
+                p_home += p
+            elif gh == ga:
+                p_draw += p
+            else:
+                p_away += p
+    return p_home, p_draw, p_away
+
+
+def prediction_rows(home_team: str, away_team: str, is_copa: int, neutral_ground: int) -> pd.DataFrame:
+    rows = pd.DataFrame(
+        [
+            {
+                "team": home_team,
+                "opponent": away_team,
+                "goals": 0,
+                "home": 1,
+                "neutral_ground": neutral_ground,
+                "is_copa": is_copa,
+                "HA_base": int(neutral_ground == 0),
+                "HA_copa_extra": int(neutral_ground == 0 and is_copa == 1),
+            },
+            {
+                "team": away_team,
+                "opponent": home_team,
+                "goals": 0,
+                "home": 0,
+                "neutral_ground": neutral_ground,
+                "is_copa": is_copa,
+                "HA_base": 0,
+                "HA_copa_extra": 0,
+            },
+        ]
+    )
+    rows["team"] = rows["team"].astype(cat_type)
+    rows["opponent"] = rows["opponent"].astype(cat_type)
+    return rows
+
+
+def predict_lambdas(model, home_team: str, away_team: str, is_copa: int = 1, neutral_ground: int = 0):
+    rows = prediction_rows(home_team, away_team, is_copa, neutral_ground)
+    mu = model.predict(rows)
+    return float(mu.iloc[0]), float(mu.iloc[1])
+
+
+def prediction_rows_many(pairs: list[tuple[str, str]], is_copa: int = 1, neutral_ground: int = 0) -> pd.DataFrame:
+    rows = []
+    for home_team, away_team in pairs:
+        rows.extend(
+            [
+                {
+                    "team": home_team,
+                    "opponent": away_team,
+                    "goals": 0,
+                    "home": 1,
+                    "neutral_ground": neutral_ground,
+                    "is_copa": is_copa,
+                    "HA_base": int(neutral_ground == 0),
+                    "HA_copa_extra": int(neutral_ground == 0 and is_copa == 1),
+                },
+                {
+                    "team": away_team,
+                    "opponent": home_team,
+                    "goals": 0,
+                    "home": 0,
+                    "neutral_ground": neutral_ground,
+                    "is_copa": is_copa,
+                    "HA_base": 0,
+                    "HA_copa_extra": 0,
+                },
+            ]
+        )
+    out = pd.DataFrame(rows)
+    out["team"] = out["team"].astype(cat_type)
+    out["opponent"] = out["opponent"].astype(cat_type)
+    return out
+
+
+def predict_pair_lambdas(model, pairs: list[tuple[str, str]], is_copa: int = 1, neutral_ground: int = 0):
+    rows = prediction_rows_many(pairs, is_copa=is_copa, neutral_ground=neutral_ground)
+    mu = np.asarray(model.predict(rows), dtype=float)
+    return mu[0::2], mu[1::2]
+```
+
+```{python}
+TeamStats = namedtuple("TeamStats", "pts pj pg pe pp gf gc gd")
+
+
+def empty_table():
+    return defaultdict(lambda: TeamStats(0, 0, 0, 0, 0, 0, 0, 0))
+
+
+def update_team_stats(table, team: str, gf: int, ga: int) -> None:
+    s = table[team]
+    gf_new = s.gf + gf
+    gc_new = s.gc + ga
+    pj_new = s.pj + 1
+    if gf > ga:
+        pg_new, pe_new, pp_new, pts_new = s.pg + 1, s.pe, s.pp, s.pts + 3
+    elif gf == ga:
+        pg_new, pe_new, pp_new, pts_new = s.pg, s.pe + 1, s.pp, s.pts + 1
+    else:
+        pg_new, pe_new, pp_new, pts_new = s.pg, s.pe, s.pp + 1, s.pts
+    table[team] = TeamStats(pts_new, pj_new, pg_new, pe_new, pp_new, gf_new, gc_new, gf_new - gc_new)
+
+
+def sort_table(table):
+    return sorted(table.items(), key=lambda item: (item[1].pts, item[1].gd, item[1].gf), reverse=True)
+
+
+def progress_bar(done: int, total: int, width: int = 30) -> str:
+    ratio = done / total
+    filled = int(width * ratio)
+    bar = "#" * filled + "-" * (width - filled)
+    return f"\rSimulaciones [{bar}] {done:,}/{total:,} ({ratio:6.1%})"
+```
+
+```{python}
+def poisson_goals(mu: float) -> int:
+    return int(np.random.poisson(mu))
+
+
+def nb_goals(mu: float, alpha: float | None) -> int:
+    if alpha is None or alpha <= 0:
+        return poisson_goals(mu)
+    n = 1.0 / alpha
+    p = n / (n + mu)
+    return int(scipy_nbinom.rvs(n=n, p=p))
+
+
+def simulate_goals_matrix(mu: np.ndarray, n_sim: int, model_type: str, alpha: float | None) -> np.ndarray:
+    if model_type == "poisson":
+        return np.random.poisson(mu[None, :], size=(n_sim, len(mu)))
+    if model_type == "nb":
+        if alpha is None or alpha <= 0:
+            return np.random.poisson(mu[None, :], size=(n_sim, len(mu)))
+        n_param = 1.0 / alpha
+        p = n_param / (n_param + mu)
+        return scipy_nbinom.rvs(n=n_param, p=p[None, :], size=(n_sim, len(mu)))
+    raise ValueError(f"model_type invalido: {model_type}")
+
+
+def simulate_match(model, home_team: str, away_team: str, model_type: str, alpha: float | None, neutral_ground: int = 0):
+    mu_h, mu_a = predict_lambdas(model, home_team, away_team, is_copa=1, neutral_ground=neutral_ground)
+    if model_type == "poisson":
+        return poisson_goals(mu_h), poisson_goals(mu_a)
+    if model_type == "nb":
+        return nb_goals(mu_h, alpha), nb_goals(mu_a, alpha)
+    raise ValueError(f"model_type invalido: {model_type}")
+
+
+def knockout_winner(model, home_team: str, away_team: str, model_type: str, alpha: float | None, neutral_ground: int = 0) -> str:
+    gh, ga = simulate_match(model, home_team, away_team, model_type, alpha, neutral_ground=neutral_ground)
+    if gh > ga:
+        return home_team
+    if ga > gh:
+        return away_team
+    return home_team if random.random() < 0.5 else away_team
+```
+
+```{python}
+def validate_clausura_fixture(clausura: pd.DataFrame) -> None:
+    counts = pd.concat([clausura["home_team"], clausura["away_team"]]).value_counts()
+    interzonal = clausura[
+        (clausura["home_team"].isin(ZONA_A_SET) & clausura["away_team"].isin(ZONA_B_SET))
+        | (clausura["home_team"].isin(ZONA_B_SET) & clausura["away_team"].isin(ZONA_A_SET))
+    ]
+    assert len(clausura) == 195, f"Se esperaban 195 partidos, hay {len(clausura)}"
+    assert len(counts) == 30, f"Se esperaban 30 equipos, hay {len(counts)}"
+    assert counts.min() == counts.max() == 13, counts.describe()
+    print(f"Fixture validado: {len(clausura)} partidos, {len(counts)} equipos, {len(interzonal)} interzonales.")
+
+
+def simulate_tournament(model, fixture: list[dict], model_type: str, alpha: float | None):
+    table_a = empty_table()
+    table_b = empty_table()
+
+    for match in fixture:
+        home = match["home_team"]
+        away = match["away_team"]
+        gh, ga = simulate_match(model, home, away, model_type, alpha)
+
+        update_team_stats(table_a if home in ZONA_A_SET else table_b, home, gh, ga)
+        update_team_stats(table_a if away in ZONA_A_SET else table_b, away, ga, gh)
+
+    top8_a = [team for team, _ in sort_table(table_a)[:8]]
+    top8_b = [team for team, _ in sort_table(table_b)[:8]]
+    regular_points = {team: int(table_a[team].pts) for team in ZONA_A_TEAMS}
+    regular_points.update({team: int(table_b[team].pts) for team in ZONA_B_TEAMS})
+
+    octavos = [
+        (top8_a[0], top8_b[7]), (top8_a[1], top8_b[6]),
+        (top8_a[2], top8_b[5]), (top8_a[3], top8_b[4]),
+        (top8_b[0], top8_a[7]), (top8_b[1], top8_a[6]),
+        (top8_b[2], top8_a[5]), (top8_b[3], top8_a[4]),
+    ]
+    qf = [knockout_winner(model, h, a, model_type, alpha) for h, a in octavos]
+    cuartos = [(qf[0], qf[1]), (qf[2], qf[3]), (qf[4], qf[5]), (qf[6], qf[7])]
+    sf = [knockout_winner(model, h, a, model_type, alpha) for h, a in cuartos]
+    finalistas = [
+        knockout_winner(model, sf[0], sf[1], model_type, alpha),
+        knockout_winner(model, sf[2], sf[3], model_type, alpha),
+    ]
+    champion = knockout_winner(model, finalistas[0], finalistas[1], model_type, alpha, neutral_ground=1)
+    return champion, regular_points, top8_a, top8_b
+
+
+def prepare_simulation_inputs(model, fixture: list[dict], teams: list[str]):
+    team_to_idx = {team: i for i, team in enumerate(teams)}
+    fixture_pairs = [(match["home_team"], match["away_team"]) for match in fixture]
+    fixture_home_idx = np.array([team_to_idx[home] for home, _ in fixture_pairs], dtype=int)
+    fixture_away_idx = np.array([team_to_idx[away] for _, away in fixture_pairs], dtype=int)
+    mu_home_fixture, mu_away_fixture = predict_pair_lambdas(model, fixture_pairs, is_copa=1, neutral_ground=0)
+
+    all_pairs = [(home, away) for home in teams for away in teams]
+    mu_home_regular, mu_away_regular = predict_pair_lambdas(model, all_pairs, is_copa=1, neutral_ground=0)
+    mu_home_neutral, mu_away_neutral = predict_pair_lambdas(model, all_pairs, is_copa=1, neutral_ground=1)
+    n_teams = len(teams)
+    lambda_regular = (
+        mu_home_regular.reshape(n_teams, n_teams),
+        mu_away_regular.reshape(n_teams, n_teams),
+    )
+    lambda_neutral = (
+        mu_home_neutral.reshape(n_teams, n_teams),
+        mu_away_neutral.reshape(n_teams, n_teams),
+    )
+    return fixture_home_idx, fixture_away_idx, mu_home_fixture, mu_away_fixture, lambda_regular, lambda_neutral
+
+
+def simulate_regular_phase_vectorized(
+    n: int,
+    home_idx: np.ndarray,
+    away_idx: np.ndarray,
+    mu_home: np.ndarray,
+    mu_away: np.ndarray,
+    model_type: str,
+    alpha: float | None,
+    n_teams: int,
+):
+    home_goals = simulate_goals_matrix(mu_home, n, model_type, alpha)
+    away_goals = simulate_goals_matrix(mu_away, n, model_type, alpha)
+    points = np.zeros((n, n_teams), dtype=np.int16)
+    gf = np.zeros((n, n_teams), dtype=np.int16)
+    gc = np.zeros((n, n_teams), dtype=np.int16)
+
+    for j, (home, away) in enumerate(zip(home_idx, away_idx)):
+        gh = home_goals[:, j]
+        ga = away_goals[:, j]
+        home_win = gh > ga
+        away_win = ga > gh
+        draw = gh == ga
+
+        points[:, home] += home_win.astype(np.int16) * 3 + draw.astype(np.int16)
+        points[:, away] += away_win.astype(np.int16) * 3 + draw.astype(np.int16)
+        gf[:, home] += gh
+        gc[:, home] += ga
+        gf[:, away] += ga
+        gc[:, away] += gh
+
+    return points, gf, gc
+
+
+def top8_indices(points_row: np.ndarray, gf_row: np.ndarray, gc_row: np.ndarray, zone_indices: np.ndarray) -> np.ndarray:
+    gd_row = gf_row - gc_row
+    ordered = sorted(
+        zone_indices,
+        key=lambda idx: (points_row[idx], gd_row[idx], gf_row[idx], -idx),
+        reverse=True,
+    )
+    return np.array(ordered[:8], dtype=int)
+
+
+def simulate_knockout_idx(
+    home_idx: int,
+    away_idx: int,
+    model_type: str,
+    alpha: float | None,
+    lambda_regular,
+    lambda_neutral,
+    neutral_ground: bool = False,
+) -> int:
+    lambda_home, lambda_away = lambda_neutral if neutral_ground else lambda_regular
+    mu_h = float(lambda_home[home_idx, away_idx])
+    mu_a = float(lambda_away[home_idx, away_idx])
+    if model_type == "poisson" or alpha is None or alpha <= 0:
+        gh = int(np.random.poisson(mu_h))
+        ga = int(np.random.poisson(mu_a))
+    elif model_type == "nb":
+        gh = nb_goals(mu_h, alpha)
+        ga = nb_goals(mu_a, alpha)
+    else:
+        raise ValueError(f"model_type invalido: {model_type}")
+
+    if gh > ga:
+        return home_idx
+    if ga > gh:
+        return away_idx
+    return home_idx if random.random() < 0.5 else away_idx
+
+
+def simulate_playoffs_idx(
+    top8_a: np.ndarray,
+    top8_b: np.ndarray,
+    model_type: str,
+    alpha: float | None,
+    lambda_regular,
+    lambda_neutral,
+) -> int:
+    octavos = [
+        (top8_a[0], top8_b[7]), (top8_a[1], top8_b[6]),
+        (top8_a[2], top8_b[5]), (top8_a[3], top8_b[4]),
+        (top8_b[0], top8_a[7]), (top8_b[1], top8_a[6]),
+        (top8_b[2], top8_a[5]), (top8_b[3], top8_a[4]),
+    ]
+    qf = [simulate_knockout_idx(h, a, model_type, alpha, lambda_regular, lambda_neutral) for h, a in octavos]
+    cuartos = [(qf[0], qf[1]), (qf[2], qf[3]), (qf[4], qf[5]), (qf[6], qf[7])]
+    sf = [simulate_knockout_idx(h, a, model_type, alpha, lambda_regular, lambda_neutral) for h, a in cuartos]
+    finalistas = [
+        simulate_knockout_idx(sf[0], sf[1], model_type, alpha, lambda_regular, lambda_neutral),
+        simulate_knockout_idx(sf[2], sf[3], model_type, alpha, lambda_regular, lambda_neutral),
+    ]
+    return simulate_knockout_idx(
+        finalistas[0],
+        finalistas[1],
+        model_type,
+        alpha,
+        lambda_regular,
+        lambda_neutral,
+        neutral_ground=True,
+    )
+
+
+def run_monte_carlo(
+    model,
+    fixture: list[dict],
+    model_type: str,
+    alpha: float | None,
+    n: int = N_SIMULACIONES,
+    show_progress: bool = True,
+):
+    if n <= 0:
+        raise ValueError(f"n debe ser positivo, recibido {n}")
+
+    random.seed(SEED)
+    np.random.seed(SEED)
+    teams = ZONA_A_TEAMS + ZONA_B_TEAMS
+    n_teams = len(teams)
+    zone_a_idx = np.arange(len(ZONA_A_TEAMS), dtype=int)
+    zone_b_idx = np.arange(len(ZONA_A_TEAMS), n_teams, dtype=int)
+    champion_counts = np.zeros(n_teams, dtype=int)
+    top8_counts = np.zeros(n_teams, dtype=int)
+    progress_step = max(1, n // 100)
+    home_idx, away_idx, mu_home, mu_away, lambda_regular, lambda_neutral = prepare_simulation_inputs(
+        model,
+        fixture,
+        teams,
+    )
+    points, gf, gc = simulate_regular_phase_vectorized(
+        n,
+        home_idx,
+        away_idx,
+        mu_home,
+        mu_away,
+        model_type,
+        alpha,
+        n_teams,
+    )
+
+    if show_progress:
+        print(progress_bar(0, n), end="", flush=True)
+
+    for i in range(n):
+        top8_a = top8_indices(points[i], gf[i], gc[i], zone_a_idx)
+        top8_b = top8_indices(points[i], gf[i], gc[i], zone_b_idx)
+        champion = simulate_playoffs_idx(top8_a, top8_b, model_type, alpha, lambda_regular, lambda_neutral)
+        champion_counts[champion] += 1
+        top8_counts[top8_a] += 1
+        top8_counts[top8_b] += 1
+
+        done = i + 1
+        if show_progress and (done == n or done % progress_step == 0):
+            print(progress_bar(done, n), end="", flush=True)
+
+    if show_progress:
+        print()
+
+    results = pd.DataFrame(
+        {
+            "team": teams,
+            "wins": champion_counts,
+            "prob_champion": champion_counts / n,
+            "prob_top8": top8_counts / n,
+            "regular_points_mean": points.mean(axis=0),
+        }
+    ).sort_values(["prob_champion", "prob_top8"], ascending=False)
+    return results.reset_index(drop=True), pd.DataFrame(points, columns=teams)
+```
+
+# 4. Paso a paso del modelado
+
+## 4.1 Preparacion del dato de entrenamiento
+
+```{python}
+df_pre_context = add_context_columns(df_pre)
+df_train_matches = df_pre_context[df_pre_context["round"].ne(CLAUSURA_ROUND)].copy()
+
+goal_data = build_goal_model_data(df_train_matches)
+goal_data, teams_all, cat_type = set_reference_team(goal_data, reference_team="San Lorenzo")
+
+data_train = goal_data[goal_data["date"].lt(VAL_START)].copy()
+data_val = goal_data[goal_data["date"].ge(VAL_START)].copy()
+data_train["team"] = data_train["team"].astype(cat_type)
+data_train["opponent"] = data_train["opponent"].astype(cat_type)
+data_val["team"] = data_val["team"].astype(cat_type)
+data_val["opponent"] = data_val["opponent"].astype(cat_type)
+
+print(f"Partidos usados para entrenamiento: {len(df_train_matches):,}")
+print(f"Observaciones equipo-partido: {len(goal_data):,}")
+print(f"Entrenamiento para seleccion xi: {len(data_train):,}")
+print(f"Validacion para seleccion xi: {len(data_val):,}")
+print(f"Referencia en la formula: {teams_all[0]}")
+display(goal_data.head())
+```
+
+## 4.2 Modelos postulados
+
+Se modelan los goles por equipo-partido con link logaritmico. La formula es:
+
+```{python}
+FORMULA
+```
+
+Modelos candidatos:
+
+- M1: Poisson, maxima verosimilitud convencional.
+- M2: Poisson con ponderacion temporal.
+- M3: Binomial Negativa con alpha estimado.
+- M4: Binomial Negativa ponderada, usando el alpha estimado en M3.
+
+## 4.3 Seleccion de ponderacion temporal
+
+```{python}
+xi_star_poisson, xi_star_nb, scores_pois, scores_nb = select_xi(data_train, data_val)
+
+scores_df = pd.DataFrame(
+    {
+        "xi": XI_GRID,
+        "log_score_poisson": [scores_pois[xi] for xi in XI_GRID],
+        "log_score_nb": [scores_nb[xi] for xi in XI_GRID],
+    }
+)
+print(f"xi* Poisson: {xi_star_poisson}")
+print(f"xi* BN:      {xi_star_nb}")
+display(scores_df)
+```
+
+## 4.4 Ajuste de modelos candidatos
+
+```{python}
+print("Ajustando M1: Poisson convencional")
+M1 = fit_poisson(goal_data, xi=0.0)
+
+print(f"Ajustando M2: Poisson ponderado xi={xi_star_poisson}")
+M2 = fit_poisson(goal_data, xi=xi_star_poisson)
+
+print("Ajustando M3: Binomial Negativa con alpha libre")
+M3, alpha_m3 = fit_nb_free_alpha(goal_data)
+
+print(f"Ajustando M4: Binomial Negativa ponderada xi={xi_star_nb}, alpha={alpha_m3:.6f}")
+M4 = fit_nb_weighted(goal_data, xi=xi_star_nb, alpha=alpha_m3)
+alpha_m4 = alpha_m3
+```
+
+## 4.5 Comparacion y seleccion del modelo
+
+```{python}
+n_obs = len(goal_data)
+bic_m1 = -2 * M1.llf + len(M1.params) * np.log(n_obs)
+try:
+    bic_m3 = -2 * M3.llf + len(M3.params) * np.log(n_obs)
+except Exception:
+    bic_m3 = np.nan
+
+try:
+    lrt_stat = 2 * (M3.llf - M1.llf)
+    lrt_p = 1 - chi2.cdf(abs(lrt_stat), df=1)
+except Exception:
+    lrt_stat = 0.0
+    lrt_p = 1.0
+
+metrics_df = pd.DataFrame(
+    [
+        {
+            "modelo": "M1", "distribucion": "Poisson", "xi": 0.0, "alpha": np.nan,
+            "log_likelihood": M1.llf, "aic": M1.aic, "bic": bic_m1,
+            "deviance_df": M1.deviance / M1.df_resid,
+            "log_score_oos": scores_pois[0.0],
+        },
+        {
+            "modelo": "M2", "distribucion": "Poisson ponderado", "xi": xi_star_poisson, "alpha": np.nan,
+            "log_likelihood": np.nan, "aic": np.nan, "bic": np.nan,
+            "deviance_df": M2.deviance / M2.df_resid,
+            "log_score_oos": scores_pois[xi_star_poisson],
+        },
+        {
+            "modelo": "M3", "distribucion": "Binomial Negativa", "xi": 0.0, "alpha": alpha_m3,
+            "log_likelihood": getattr(M3, "llf", np.nan), "aic": getattr(M3, "aic", np.nan), "bic": bic_m3,
+            "deviance_df": getattr(M3, "deviance", np.nan) / getattr(M3, "df_resid", np.nan),
+            "log_score_oos": scores_nb[0.0],
+        },
+        {
+            "modelo": "M4", "distribucion": "Binomial Negativa ponderada", "xi": xi_star_nb, "alpha": alpha_m4,
+            "log_likelihood": np.nan, "aic": np.nan, "bic": np.nan,
+            "deviance_df": M4.deviance / M4.df_resid,
+            "log_score_oos": scores_nb[xi_star_nb],
+        },
+    ]
+)
+print(f"LRT M3 vs M1: stat={lrt_stat:.4f}, p={lrt_p:.4f}")
+display(metrics_df)
+```
+
+```{python}
+mejora_xi_pct = (scores_pois[xi_star_poisson] - scores_pois[0.0]) / abs(scores_pois[0.0]) * 100
+
+if lrt_p > 0.05 and mejora_xi_pct < 1.0:
+    selected_name = "M1"
+    selected_model = M1
+    selected_type = "poisson"
+    selected_alpha = None
+elif lrt_p > 0.05:
+    selected_name = "M2"
+    selected_model = M2
+    selected_type = "poisson"
+    selected_alpha = None
+elif mejora_xi_pct < 1.0:
+    selected_name = "M3"
+    selected_model = M3
+    selected_type = "nb"
+    selected_alpha = alpha_m3
+else:
+    selected_name = "M4"
+    selected_model = M4
+    selected_type = "nb"
+    selected_alpha = alpha_m4
+
+print(f"Modelo seleccionado: {selected_name} ({selected_type})")
+print(f"Mejora porcentual por ponderacion temporal Poisson: {mejora_xi_pct:.3f}%")
+print(f"Alpha seleccionado: {selected_alpha}")
+```
+
+## 4.6 Coeficientes del modelo seleccionado
+
+```{python}
+coef_df = pd.DataFrame(
+    {
+        "coef": selected_model.params,
+        "exp_coef": np.exp(selected_model.params),
+    }
+)
+display(coef_df)
+```
+
+```{python}
+example_matches = [
+    ("River Plate", "Boca Juniors"),
+    ("Boca Juniors", "River Plate"),
+    ("Racing Club", "Independiente"),
+    ("Huracán", "San Lorenzo"),
+    ("Newell's Old Boys", "Rosario Central"),
+]
+
+probs = []
+for home, away in example_matches:
+    mu_h, mu_a = predict_lambdas(selected_model, home, away, is_copa=1, neutral_ground=0)
+    p_h, p_d, p_a = outcome_probs(mu_h, mu_a)
+    probs.append(
+        {
+            "local": home,
+            "visitante": away,
+            "mu_local": mu_h,
+            "mu_visitante": mu_a,
+            "p_gana_local": p_h,
+            "p_empate": p_d,
+            "p_gana_visitante": p_a,
+        }
+    )
+
+display(pd.DataFrame(probs))
+```
+
+## 4.7 Simulacion final del Clausura 2025
+
+```{python}
+df_full_context = add_context_columns(df_full)
+df_clausura = df_full_context[df_full_context["round"].eq(CLAUSURA_ROUND)].copy()
+validate_clausura_fixture(df_clausura)
+
+fixture_clausura = df_clausura[["home_team", "away_team"]].to_dict("records")
+display(df_clausura[["date", "home_team", "away_team", "match_week"]].head())
+```
+
+```{python}
+resultados_mc, puntos_clausura = run_monte_carlo(
+    selected_model,
+    fixture_clausura,
+    model_type=selected_type,
+    alpha=selected_alpha,
+    n=N_SIMULACIONES,
+)
+
+print(f"Suma de probabilidades de campeon: {resultados_mc['prob_champion'].sum():.6f}")
+display(resultados_mc)
+```
+
+## 4.8 Tabla general Apertura + Clausura simulado
+
+```{python}
+def apertura_points(df: pd.DataFrame) -> dict[str, int]:
+    apertura = df[df["round"].eq(APERTURA_ROUND)].copy()
+    pts = defaultdict(int)
+    for _, row in apertura.iterrows():
+        home, away = row["home_team"], row["away_team"]
+        gh, ga = int(row["home_score"]), int(row["away_score"])
+        if gh > ga:
+            pts[home] += 3
+        elif ga > gh:
+            pts[away] += 3
+        else:
+            pts[home] += 1
+            pts[away] += 1
+    return pts
+
+
+pts_apertura = apertura_points(df_full_context)
+liga_counts = defaultdict(int)
+teams_2025 = ZONA_A_TEAMS + ZONA_B_TEAMS
+
+random.seed(SEED)
+for i in range(N_SIMULACIONES):
+    totales = {team: pts_apertura.get(team, 0) + int(puntos_clausura.loc[i, team]) for team in teams_2025}
+    winner = max(totales, key=lambda team: (totales[team], random.random()))
+    liga_counts[winner] += 1
+
+tabla_general = pd.DataFrame(
+    {
+        "team": teams_2025,
+        "pts_apertura": [pts_apertura.get(team, 0) for team in teams_2025],
+        "pts_clausura_media": [puntos_clausura[team].mean() for team in teams_2025],
+        "pts_total_media": [pts_apertura.get(team, 0) + puntos_clausura[team].mean() for team in teams_2025],
+        "prob_liga": [liga_counts[team] / N_SIMULACIONES for team in teams_2025],
+    }
+).sort_values("prob_liga", ascending=False)
+
+display(tabla_general)
+```
