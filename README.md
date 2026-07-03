@@ -1,1 +1,1 @@
-# tesina_chino
+# Tesis de Licenciatura en Estadística. Universidad Nacional de Rosario
